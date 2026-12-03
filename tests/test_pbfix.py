@@ -168,3 +168,58 @@ def test_entry_point_declared():
 
     meta = tomllib.loads((pathlib.Path(__file__).parent.parent / "pyproject.toml").read_text())
     assert meta["project"]["scripts"]["pbfix"] == "pbre.pbfix:main"
+
+
+# --- regressions from review -----------------------------------------------
+
+
+def test_valid_utf8_text_is_not_mistaken_for_double_encoding():
+    """C3 A9 ("é") round-trips through Latin-1, but here it's real text: the
+    file is a valid message behind one junk byte."""
+    msg = b"\x0a\x02\xc3\xa9" + b"\x10\x01" * 20
+    fields, fixed = diagnose_and_fix(b"\x00" + msg, trim=True)
+    assert fixed == msg
+    assert [s.name for s in fields["steps"]] == ["trim"]
+    assert "treating them as ordinary UTF-8 text" in fields["found"][0]
+
+
+def test_real_double_encoding_still_wins(orig):
+    fields, fixed = diagnose_and_fix(double(orig), trim=True)
+    assert fixed == orig and [s.name for s in fields["steps"]] == ["double-encoding"]
+
+
+def test_failed_repair_falls_through_to_trim():
+    """A valid message with a literal U+FFFD in a string, behind a junk byte."""
+    fields, fixed = diagnose_and_fix(bytes.fromhex("000a03efbfbd"), trim=True)
+    assert fixed == bytes.fromhex("0a03efbfbd")
+    assert any("continuing with the bytes unchanged" in f for f in fields["found"])
+
+
+def test_anchored_windows_paths_stay_inside_out_dir():
+    from pathlib import Path, PureWindowsPath
+
+    from pbre.pbfix import _output_path
+
+    out = Path("fixed")
+    assert _output_path(r"caps\a.bin", out, PureWindowsPath) == out / "caps" / "a.bin"
+    for src in (r"\caps\a.bin", "C:a.bin", r"C:\caps\a.bin", r"..\a.bin"):
+        assert _output_path(src, out, PureWindowsPath) == out / "a.bin"
+
+
+def test_report_cannot_overwrite_inputs_or_outputs(caps, capsys, orig):
+    before = (caps / "caps/valid.bin").read_bytes()
+    rc, _, err = run(capsys, "--check", "--report", "caps/valid.bin", "caps/valid.bin")
+    assert rc == 2 and "would overwrite caps/valid.bin" in err
+    assert (caps / "caps/valid.bin").read_bytes() == before
+    rc, _, err = run(capsys, "-o", "out", "--report", "out/caps/double.bin", "caps/double.bin")
+    assert rc == 2 and "would overwrite" in err
+
+
+def test_write_errors_fail_one_file_and_continue(caps, capsys, orig):
+    (caps / "ro").mkdir()
+    (caps / "ro" / "caps").write_bytes(b"")  # a file where a folder is needed
+    rc, out, _ = run(capsys, "-o", "ro", "--report", "r.json", "caps/double.bin", "caps/mangled.bin")
+    assert rc == 1
+    assert "could not write" in out
+    report = json.loads((caps / "r.json").read_text())  # still written
+    assert {r["status"] for r in report} == {"failed"}

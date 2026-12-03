@@ -30,7 +30,7 @@ import json
 import os
 import sys
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import List, Optional, Sequence
 
 from . import __version__
@@ -72,31 +72,28 @@ def _parses(data: bytes) -> bool:
         return False
 
 
-def diagnose_and_fix(data: bytes, trim: bool = False, force_mojibake: bool = False):
-    """Work out what is wrong with ``data`` and fix it.
-
-    Returns ``(result_fields, fixed_bytes)``; ``fixed_bytes`` is None when no
-    fix was needed or the data couldn't be fixed (``error`` says why).
-    """
+def _pipeline(data: bytes, undo_double: bool, trim: bool) -> dict:
+    """Run the fixes on ``data``, optionally starting by undoing double
+    encoding. Returns a result dict including ``fixed`` (bytes or None) and
+    ``kept`` (fraction of the post-fix bytes kept by --trim, 1.0 if none)."""
     found: List[str] = []
     steps: List[Step] = []
     lost: List[dict] = []
-
-    if _parses(data) and not force_mojibake:
-        return {"status": "ok", "found": ["already a valid protobuf message"]}, None
-
     work = data
+
     # 1. Double UTF-8 encoding.
-    if force_mojibake or looks_double_encoded(work):
+    if undo_double:
         found.append("double UTF-8 encoding (C2/C3 pairs that undo cleanly)")
         try:
             undone = fix_mojibake(work)
         except ValueError as e:
-            return {"status": "failed", "found": found, "error": str(e)}, None
+            return {"status": "failed", "found": found, "error": str(e), "fixed": None, "kept": 0.0, "steps": steps}
         steps.append(Step("double-encoding", f"undo double UTF-8 encoding ({len(work)} -> {len(undone)} bytes)"))
         work = undone
 
-    # 2. EF BF BD damage.
+    # 2. EF BF BD damage. If the repair can't find a structure, carry on with
+    # the bytes unchanged: they may be a valid message with a literal U+FFFD
+    # in a string, wrapped in extra bytes that --trim can handle.
     replacements = count_replacements(work)
     if replacements and not _parses(work):
         found.append(
@@ -105,40 +102,37 @@ def diagnose_and_fix(data: bytes, trim: bool = False, force_mojibake: bool = Fal
         )
         try:
             result = repair(work)
+            why = "found no consistent structure"
         except RepairTooHard as e:
-            return {"status": "failed", "found": found, "steps": steps, "error": f"repair gave up: {e}"}, None
+            result, why = None, f"gave up: {e}"
         if result is None:
-            return {
-                "status": "failed",
-                "found": found,
-                "steps": steps,
-                "error": "repair found no consistent structure (a replacement may stand for "
-                "more than one byte, or the file is cut short or has extra bytes)",
-            }, None
-        exact = sum(b.status == "exact" for b in result.lost)
-        guess = sum(b.status == "guess" for b in result.lost)
-        unknown = sum(b.status == "unknown" for b in result.lost)
-        steps.append(
-            Step(
-                "repair",
-                f"rebuild the structure around {len(result.lost)} lost byte{'s' if len(result.lost) != 1 else ''}: "
-                f"{exact} recovered exactly, {guess} guessed, {unknown} unknown "
-                f"({len(work)} -> {len(result.data)} bytes)",
+            found.append(f"repair {why}; continuing with the bytes unchanged")
+        else:
+            exact = sum(b.status == "exact" for b in result.lost)
+            guess = sum(b.status == "guess" for b in result.lost)
+            unknown = sum(b.status == "unknown" for b in result.lost)
+            steps.append(
+                Step(
+                    "repair",
+                    f"rebuild the structure around {len(result.lost)} lost byte{'s' if len(result.lost) != 1 else ''}: "
+                    f"{exact} recovered exactly, {guess} guessed, {unknown} unknown "
+                    f"({len(work)} -> {len(result.data)} bytes)",
+                )
             )
-        )
-        lost = [
-            {"offset": b.offset, "value": f"0x{b.value:02x}" if b.status != "unknown" else None,
-             "status": b.status, "what": b.what}
-            for b in result.lost
-        ]
-        work = result.data
+            lost = [
+                {"offset": b.offset, "value": f"0x{b.value:02x}" if b.status != "unknown" else None,
+                 "status": b.status, "what": b.what}
+                for b in result.lost
+            ]
+            work = result.data
 
     # 3. Extra bytes around the message.
+    kept = 1.0
+    trimmable = False
     if not _parses(work):
         result = scan(work, top=1)
         found.extend(f"scan: {h}" for h in result.hints)
         best = result.best
-        trimmable = False
         if best is not None and (best.leading or best.trailing):
             coverage = (best.end - best.start) / len(work)
             trimmable = coverage >= _MIN_TRIM_COVERAGE and best.confidence >= LOW_CONFIDENCE
@@ -153,8 +147,10 @@ def diagnose_and_fix(data: bytes, trim: bool = False, force_mojibake: bool = Fal
                 steps.append(
                     Step("trim", f"trim to bytes {c.start}..{c.end} (drop {c.leading} leading, {c.trailing} trailing)")
                 )
+                kept = (c.end - c.start) / len(work)
                 work = work[c.start : c.end]
 
+    common = {"found": found, "steps": steps, "lost_bytes": lost, "kept": kept}
     if not _parses(work):
         if not trim and trimmable:
             error = "the message has extra bytes around it; use --trim to cut them away"
@@ -162,8 +158,50 @@ def diagnose_and_fix(data: bytes, trim: bool = False, force_mojibake: bool = Fal
             error = "still not a valid protobuf message after the fixes above"
         else:
             error = "no known damage pattern found, and it is not a valid protobuf message"
-        return {"status": "failed", "found": found, "steps": steps, "lost_bytes": lost, "error": error}, None
-    return {"status": "fixed", "found": found, "steps": steps, "lost_bytes": lost}, work
+        return {"status": "failed", "error": error, "fixed": None, **common}
+    return {"status": "fixed", "fixed": work, **common}
+
+
+def _rank(r: dict, undid_double: bool):
+    """Prefer: a fix over a failure; no trimming over trimming; keeping more
+    of the data; and, all else equal, leaving the bytes' encoding alone."""
+    trimmed = any(s.name == "trim" for s in r["steps"])
+    return (r["status"] == "fixed", not trimmed, r["kept"], not undid_double)
+
+
+def diagnose_and_fix(data: bytes, trim: bool = False, force_mojibake: bool = False):
+    """Work out what is wrong with ``data`` and fix it.
+
+    Returns ``(result_fields, fixed_bytes)``; ``fixed_bytes`` is None when no
+    fix was needed or the data couldn't be fixed (``error`` says why).
+
+    A clean Latin-1 round trip doesn't prove the data was double-encoded: a
+    valid message with ordinary UTF-8 text (an "é" is C3 A9) round-trips too.
+    So when double encoding is suspected, both readings are tried, and the
+    one that yields a message with the least guessing wins (see _rank).
+    """
+    if _parses(data) and not force_mojibake:
+        return {"status": "ok", "found": ["already a valid protobuf message"]}, None
+
+    if force_mojibake:
+        choice = _pipeline(data, True, trim)
+    elif looks_double_encoded(data):
+        with_undo = _pipeline(data, True, trim)
+        without = _pipeline(data, False, trim)
+        if _rank(with_undo, True) >= _rank(without, False):
+            choice = with_undo
+        else:
+            choice = without
+            choice["found"].insert(
+                0,
+                "C2/C3 pairs look like double UTF-8 encoding, but undoing it doesn't give a "
+                "better result; treating them as ordinary UTF-8 text",
+            )
+    else:
+        choice = _pipeline(data, False, trim)
+    fixed = choice.pop("fixed")
+    choice.pop("kept")
+    return choice, fixed
 
 
 def expand_patterns(patterns: Sequence[str]) -> List[str]:
@@ -186,13 +224,24 @@ def expand_patterns(patterns: Sequence[str]) -> List[str]:
     return out
 
 
-def _output_path(src: str, out_dir: Path) -> Path:
+def _output_path(src: str, out_dir: Path, flavour=PurePath) -> Path:
     """Keep relative paths under the output folder; use the bare name for
-    absolute paths or paths that climb out with '..'."""
-    p = Path(src)
-    if not p.is_absolute() and ".." not in p.parts:
-        return out_dir / p
+    anything anchored or climbing out with '..'.
+
+    "Anchored" is stricter than "absolute": on Windows ``\\caps\\a.bin``
+    (root-relative) and ``C:a.bin`` (drive-relative) aren't absolute, but
+    joining either onto the output folder would discard the folder."""
+    p = flavour(src)
+    if not p.anchor and ".." not in p.parts:
+        return out_dir.joinpath(*p.parts)
     return out_dir / p.name
+
+
+def _same_file(a, b) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -239,6 +288,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not files:
         print("pbfix: no files matched " + " ".join(repr(p) for p in args.patterns), file=sys.stderr)
         return 2
+    if args.report:
+        clashes = [f for f in files if _same_file(args.report, f)]
+        if out_dir is not None:
+            clashes += [str(_output_path(f, out_dir)) for f in files if _same_file(args.report, _output_path(f, out_dir))]
+        if clashes:
+            print(
+                f"pbfix: --report {args.report} would overwrite {clashes[0]}; choose another report path",
+                file=sys.stderr,
+            )
+            return 2
 
     results: List[FileResult] = []
     for path in files:
@@ -262,12 +321,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             payload = fixed if res.status == "fixed" else (data if res.status == "ok" and args.copy_unchanged else None)
             if payload is not None:
                 dest = _output_path(path, out_dir)
-                if dest.exists() and not args.overwrite:
+                if any(_same_file(dest, f) for f in files):
+                    res.status, res.error = "failed", f"{dest} is an input file; refusing to overwrite it"
+                elif dest.exists() and not args.overwrite:
                     res.status, res.error = "failed", f"{dest} already exists (use --overwrite)"
                 else:
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(payload)
-                    res.output, res.size_out = str(dest), len(payload)
+                    try:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(payload)
+                        res.output, res.size_out = str(dest), len(payload)
+                    except OSError as e:
+                        res.status, res.error = "failed", f"could not write {dest}: {e}"
         results.append(res)
         _print(res, args)
 
@@ -277,10 +341,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parts += [f"{n} {labels[s]}" for s, n in counts.items() if n]
     print("pbfix: " + ", ".join(parts))
     if args.report:
-        Path(args.report).write_text(
-            json.dumps([asdict(r) for r in results], indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-        print(f"pbfix: wrote report to {args.report}")
+        try:
+            Path(args.report).write_text(
+                json.dumps([asdict(r) for r in results], indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            print(f"pbfix: wrote report to {args.report}")
+        except OSError as e:
+            print(f"pbfix: could not write report {args.report}: {e}", file=sys.stderr)
+            return 1
     return 1 if counts["failed"] else 0
 
 
