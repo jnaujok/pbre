@@ -10,7 +10,7 @@ from typing import List, Optional, Sequence
 
 from . import __version__
 from .decoder import DecodeOptions, decode
-from .inputs import decode_text_encoding, split_frames
+from .inputs import decode_text_encoding, fix_mojibake, looks_double_encoded, split_frames
 from .protogen import generate_proto
 from .render import preview, render_text, to_json
 from .repair import RepairTooHard, count_replacements, repair
@@ -48,6 +48,12 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--skip", type=int, default=0, metavar="N", help="skip N leading bytes of each input"
+    )
+    p.add_argument(
+        "--fix-mojibake",
+        action="store_true",
+        help="undo a double UTF-8 encoding first: run .decode('utf-8').encode('latin-1') "
+        "on each input (after --format, before --skip and framing)"
     )
     p.add_argument(
         "-H",
@@ -158,6 +164,13 @@ def _read_inputs_located(args):
             name = path
         try:
             data = decode_text_encoding(data, args.format)
+            if args.fix_mojibake:
+                before = len(data)
+                data = fix_mojibake(data)
+                print(
+                    f"pbre: {name}: --fix-mojibake: {before} bytes -> {len(data)} bytes",
+                    file=sys.stderr,
+                )
         except ValueError as e:
             raise SystemExit(f"pbre: {name}: {e}")
         data = data[args.skip :]
@@ -258,13 +271,21 @@ def _analyze(args):
         except DecodeError as e:
             label = f"message {i + 1}" if len(blobs) > 1 else "input"
             mangled = count_replacements(blob)
-            hint = (
-                f"hint: the input contains {mangled} EF BF BD sequence{'s' if mangled != 1 else ''}"
-                " (U+FFFD): it was probably mangled by a UTF-8 text decode; try --repair"
-                if mangled and not repairing
-                else "hint: try --find-start (or 'pbre scan' to see candidates), "
-                "--format hex/base64, --skip N, --delimited or --grpc"
-            )
+            if mangled and not repairing:
+                hint = (
+                    f"hint: the input contains {mangled} EF BF BD sequence{'s' if mangled != 1 else ''}"
+                    " (U+FFFD): it was probably mangled by a UTF-8 text decode; try --repair"
+                )
+            elif not args.fix_mojibake and looks_double_encoded(blob):
+                hint = (
+                    "hint: the input looks double UTF-8 encoded (C2/C3 pairs that undo cleanly); "
+                    "try --fix-mojibake"
+                )
+            else:
+                hint = (
+                    "hint: try --find-start (or 'pbre scan' to see candidates), "
+                    "--format hex/base64, --skip N, --delimited or --grpc"
+                )
             raise SystemExit(f"pbre: {label} is not a valid protobuf message: {e}\n{hint}")
     schema = infer_schema(decoded, args.message_name, hints)
     return decoded, schema, losts

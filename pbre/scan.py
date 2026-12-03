@@ -286,6 +286,12 @@ def _detect_hints(buf: bytes) -> List[str]:
             "probably mangled by a UTF-8 text decode, which shifts every later offset; "
             "try 'pbre decode --repair' or recapture the raw bytes"
         )
+    from .inputs import looks_double_encoded
+
+    if looks_double_encoded(buf):
+        hints.append(
+            "looks double UTF-8 encoded (C2/C3 pairs that undo cleanly): try --fix-mojibake"
+        )
     if buf[:2] == b"\x1f\x8b":
         hints.append("starts with 1f 8b: looks gzip-compressed; decompress it first")
     elif buf[:1] == b"\x78" and buf[1:2] in (b"\x01", b"\x5e", b"\x9c", b"\xda"):

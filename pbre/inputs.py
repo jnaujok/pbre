@@ -13,6 +13,51 @@ _HEX_RE = re.compile(rb"^(?:0x)?[0-9a-fA-F\s:,]+$")
 _HEX_STRIP = re.compile(rb"0x|[\s:,]")
 
 
+def fix_mojibake(data: bytes) -> bytes:
+    """Undo a double UTF-8 encoding: ``data.decode("utf-8").encode("latin-1")``.
+
+    Double encoding happens when binary (or already-UTF-8) bytes are read as
+    Latin-1 text and then written out as UTF-8: every byte >= 0x80 becomes a
+    two-byte sequence starting with C2 or C3. No information is lost, so this
+    reverses it exactly.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(
+            f"--fix-mojibake: input is not valid UTF-8 (byte 0x{data[e.start]:02x} at offset "
+            f"{e.start}), so it was not double-encoded this way"
+        ) from None
+    try:
+        return text.encode("latin-1")
+    except UnicodeEncodeError as e:
+        ch = text[e.start]
+        offset = len(text[: e.start].encode("utf-8"))
+        hint = (
+            "; it may have been double-encoded through Windows-1252 rather than Latin-1"
+            if ch in _CP1252_EXTRAS
+            else ""
+        )
+        raise ValueError(
+            f"--fix-mojibake: character U+{ord(ch):04X} at offset {offset} has no Latin-1 "
+            f"equivalent{hint}"
+        ) from None
+
+
+# Characters Windows-1252 puts in 0x80-0x9F, where Latin-1 has control codes.
+_CP1252_EXTRAS = set(bytes(range(0x80, 0xA0)).decode("cp1252", errors="ignore"))
+
+
+def looks_double_encoded(data: bytes) -> bool:
+    """Would --fix-mojibake apply cleanly and change anything?"""
+    if not re.search(rb"[\xc2\xc3][\x80-\xbf]", data):
+        return False
+    try:
+        return data.decode("utf-8").encode("latin-1") != data
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        return False
+
+
 def decode_text_encoding(data: bytes, fmt: str) -> bytes:
     """Convert ``data`` from ``fmt`` (raw, hex, base64, auto) to raw bytes."""
     if fmt == "raw":

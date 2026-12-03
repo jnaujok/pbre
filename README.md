@@ -119,6 +119,7 @@ that happens to be empty in one sample is still recognised as a string.
 | `--delimited` | Input is a stream of varint-length-prefixed messages, as written by `writeDelimitedTo`. Each message is one sample. |
 | `--grpc` | Input is gRPC-framed: each message has a 5-byte prefix. Compressed frames are not supported. |
 | `--skip N` | Skip N leading bytes, for example a custom header. |
+| `--fix-mojibake` | Undo a double UTF-8 encoding before anything else: runs `.decode("utf-8").encode("latin-1")` on each input, after `--format` and before `--skip` and framing. See [Double-encoded data](#double-encoded-data). |
 | `--find-start` | (`decode`, `proto`) If the input doesn't parse from its first byte, find the most plausible start and end of the message and decode only that span. See [Finding the message in a larger blob](#finding-the-message-in-a-larger-blob). |
 | `--candidate N` | (`decode`, `proto`) Like `--find-start`, but use candidate N from `pbre scan` instead of the best one. |
 | `--repair` | (`decode`, `proto`) Best-effort repair of data that went through a UTF-8 text decode and contains `EF BF BD` sequences. See [Repairing data mangled by a text decode](#repairing-data-mangled-by-a-text-decode). |
@@ -242,6 +243,30 @@ one, so the fields stay nested, marks it `guess` and lists the others.
 Rarely, one `EF BF BD` stands for two or three bytes (a truncated multi-byte
 sequence). If no consistent structure exists under the one-byte assumption,
 `--repair` says so and stops.
+
+### Double-encoded data
+
+If your data is full of `C2 xx` and `C3 xx` pairs, it was probably read as
+Latin-1 text and then written out as UTF-8. Every byte of `0x80` or above
+became two bytes. Unlike `EF BF BD` damage, nothing is lost, and
+`--fix-mojibake` reverses it exactly:
+
+```
+$ pbre decode capture.bin
+pbre: input is not a valid protobuf message: field number 0 at offset 18
+hint: the input looks double UTF-8 encoded (C2/C3 pairs that undo cleanly); try --fix-mojibake
+$ pbre decode --fix-mojibake capture.bin
+pbre: capture.bin: --fix-mojibake: 25 bytes -> 22 bytes
+Message {
+  1 field_1: int32 = 150
+  ...
+```
+
+pbre suggests the flag when it sees this pattern, in decode errors and in
+`pbre scan`. If the input isn't valid UTF-8, or contains characters with no
+Latin-1 equivalent, `--fix-mojibake` stops with an error instead of guessing.
+A euro sign or curly quotes usually mean the text went through Windows-1252
+rather than Latin-1, and the error says so.
 
 ### Hints
 
