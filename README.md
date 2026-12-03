@@ -103,6 +103,7 @@ release.
 pbre [decode] FILE...  [options]     # show the decoded fields (default command)
 pbre proto    FILE...  [options]     # print or write the inferred .proto
 pbre scan     FILE...  [options]     # find where a message starts/ends in a larger blob
+pbfix PATTERN... -o DIR [options]    # diagnose and fix damaged captures in bulk
 ```
 
 When you don't pass a file, or pass `-`, pbre reads standard input. If several
@@ -267,6 +268,59 @@ pbre suggests the flag when it sees this pattern, in decode errors and in
 Latin-1 equivalent, `--fix-mojibake` stops with an error instead of guessing.
 A euro sign or curly quotes usually mean the text went through Windows-1252
 rather than Latin-1, and the error says so.
+
+### Fixing many files at once: pbfix
+
+`pbfix` runs the checks above over every file matching a wildcard. It first
+works out what is wrong with each file, then applies only the fixes that file
+needs, and writes the results to a folder you choose. Originals are never
+modified.
+
+```
+$ pbfix --check 'captures/**/*.bin'          # diagnose only, write nothing
+$ pbfix -o fixed 'captures/**/*.bin'         # write fixed copies to ./fixed
+captures/double.bin: fixed -> fixed/captures/double.bin (240 -> 193 bytes)
+  found: double UTF-8 encoding (C2/C3 pairs that undo cleanly)
+  fix: undo double UTF-8 encoding (240 -> 193 bytes)
+captures/sub/both.bin: fixed -> fixed/captures/sub/both.bin (380 -> 193 bytes)
+  found: double UTF-8 encoding (C2/C3 pairs that undo cleanly)
+  found: 35 EF BF BD replacement characters (bytes lost to a UTF-8 decode; later lengths are off)
+  fix: undo double UTF-8 encoding (380 -> 263 bytes)
+  fix: rebuild the structure around 35 lost bytes: 0 recovered exactly, 1 guessed, 34 unknown (263 -> 193 bytes)
+  note: 35 lost bytes could not be fully recovered; their values are placeholders (see -v or --report)
+captures/valid.bin: ok, already valid
+pbfix: 3 files, 1 already valid, 2 fixed
+```
+
+For each file, in this order:
+
+1. **Already valid?** A file that parses as protobuf is left alone. Use
+   `--copy-unchanged` to copy it to the output folder anyway.
+2. **Double UTF-8 encoding** is undone exactly (`--fix-mojibake`).
+3. **`EF BF BD` damage** is repaired (`--repair`): the structure and lengths
+   are rebuilt, so fields are no longer cut short or overrun.
+4. **Extra bytes around the message** are reported. With `--trim` they're cut
+   away, but only when the message covers most of the file and the scan is
+   confident.
+
+Step 2 comes before step 3 because replacement characters that were
+double-encoded appear as `C3 AF C2 BF C2 BD`, not `EF BF BD`.
+
+| Option | Meaning |
+| --- | --- |
+| `-o, --out-dir DIR` | Folder for fixed files, created if needed. Relative paths are kept (`captures/a.bin` is written to `DIR/captures/a.bin`). Files already inside `DIR` are never treated as inputs. |
+| `--check` | Diagnose and report only; write nothing. |
+| `--trim` | Also cut away extra bytes around the message (see step 4). |
+| `--force-mojibake` | Undo double encoding even if the file parses already or doesn't look double-encoded. |
+| `--copy-unchanged` | Copy files that needed no fixing into `DIR` too. |
+| `--overwrite` | Replace files that already exist in `DIR`. |
+| `--report FILE` | Write a JSON report: per file, what was found, the fixes applied and every lost byte. |
+| `-v` / `-q` | List every lost byte / print only problems and the summary. |
+
+Quote the patterns (`'captures/*.bin'`) to let pbfix expand them itself. That
+also works on Windows and supports `**` for subfolders; unquoted patterns
+expanded by your shell work too. The exit status is 0 when every file was
+valid or fixed, 1 if any file failed, and 2 when nothing matched.
 
 ### Hints
 
